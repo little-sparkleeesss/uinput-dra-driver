@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install BPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libbpf-dev
+
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt required for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build BPF object
+        run: make bpf
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: make test
+
+      - name: Build binaries
+        run: make bins
+
+      - name: Show build outputs
+        run: ls -l bin/ internal/agent/assets/uinput_dra.bpf.o
+
+  aux-build:
+    name: Auxiliary assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            checkpolicy semodule-utils gcc libudev-dev libinput-dev python3
+
+      - name: Build SELinux policy
+        run: make selinux
+
+      - name: Build hotplug test clients
+        run: |
+          gcc -O2 -Wall -o /tmp/libudev-mon test/hotplug/libudev_mon.c -ludev
+          gcc -O2 -Wall -o /tmp/libinput-headless test/hotplug/libinput_headless.c -linput -ludev
+          ls -l /tmp/libudev-mon /tmp/libinput-headless
+
+      - name: Check shell script syntax
+        run: sh -n deploy/host/install.sh
+
+      - name: Check Python syntax
+        run: python3 -m py_compile test/e2e/verify.py test/e2e/verify_module.py test/images/build_image.py
+
+  package:
+    name: Build artifacts
+    needs: [build-test, aux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      ACTOR: ${{ github.actor }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve version
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="$GITHUB_REF_NAME"
+            IS_TAG=1
+          else
+            VERSION="nightly"
+            IS_TAG=0
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[a-z0-9][a-z0-9._-]*$'; then
+            echo "invalid version: $VERSION (must match [a-z0-9][a-z0-9._-]*)" >&2
+            exit 1
+          fi
+          {
+            echo "VERSION=${VERSION}"
+            echo "IS_TAG=${IS_TAG}"
+          } >> "$GITHUB_ENV"
+          echo "version=${VERSION} is_tag=${IS_TAG}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libbpf-dev checkpolicy semodule-utils python3
+
+      - name: Build binaries and SELinux policy
+        run: |
+          make bins
+          make selinux
+
+      - name: Build node image
+        run: |
+          IMAGE="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/uinput-dra-node:${VERSION}"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          R=.work/rootfs-node
+          mkdir -p "$R/usr/local/bin" "$R/tmp" dist
+          install -m755 bin/uinput-dra-agent bin/uinput-dra-plugin bin/uinput-dra-ctl "$R/usr/local/bin/"
+          chmod 1777 "$R/tmp"
+          python3 test/images/build_image.py --rootfs "$R" \
+            --tag "$IMAGE" --out dist/uinput-dra-node.tar \
+            --entrypoint /usr/local/bin/uinput-dra-agent --cmd '["--version"]'
+
+      - name: Package release assets
+        run: |
+          mkdir -p dist/release dist/stage
+          cp deploy/selinux/uinput_dra.pp dist/release/uinput_dra.pp
+          install -m755 bin/uinput-dra-runc dist/release/uinput-dra-runc
+          install -m755 deploy/host/install.sh dist/release/install.sh
+          MOD_VER="$(sed -n 's/^[[:space:]]*PACKAGE_VERSION[[:space:]]*=[[:space:]]*//p' kernel/uinput_dra_handler/dkms.conf \
+            | head -n 1 | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
+          if [ -z "$MOD_VER" ]; then
+            echo "PACKAGE_VERSION not found in kernel/uinput_dra_handler/dkms.conf" >&2
+            exit 1
+          fi
+          MOD_STAGE="uinput_dra_handler-${MOD_VER}"
+          mkdir -p "dist/stage/${MOD_STAGE}"
+          cp -a kernel/uinput_dra_handler/. "dist/stage/${MOD_STAGE}/"
+          tar -C dist/stage -czf "dist/release/${MOD_STAGE}.tar.gz" "${MOD_STAGE}"
+          ls -l dist/release
+
+      - name: Push image to GHCR
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker load -i dist/uinput-dra-node.tar
+          docker push "$IMAGE"
+
+      - name: Publish GitHub Release
+        run: |
+          if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/release/* --clobber --repo "$REPO"
+          else
+            EXTRA_ARGS=()
+            if [ "${IS_TAG}" != "1" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$VERSION" dist/release/* \
+              --target "$GITHUB_SHA" \
+              --title "$VERSION" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}" \
+              --repo "$REPO"
+          fi
