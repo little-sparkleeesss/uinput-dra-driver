@@ -87,13 +87,6 @@ static __always_inline int hexval(char c)
 	return -1;
 }
 
-enum cgroup_comp_kind {
-	COMP_OTHER = 0,
-	COMP_KUBEPODS_ROOT,
-	COMP_QOS,
-	COMP_POD,
-};
-
 static __always_inline int starts_kubepods(const char *s)
 {
 	return s[0] == 'k' && s[1] == 'u' && s[2] == 'b' && s[3] == 'e' &&
@@ -251,13 +244,43 @@ static __always_inline struct cgroup *cgroup_ancestor(struct cgroup *cgrp,
 	return node;
 }
 
+#define CGROUP_NAME_MAX 96
+
+static __always_inline long read_cgroup_name(struct cgroup *cgrp, int idx,
+					     char *name)
+{
+	struct cgroup *node = cgroup_ancestor(cgrp, idx);
+	if (!node)
+		return -1;
+	struct kernfs_node *kn = NULL;
+	if (bpf_core_read(&kn, sizeof(kn), &node->kn) || !kn)
+		return -1;
+	const char *nptr = NULL;
+	if (bpf_core_read(&nptr, sizeof(nptr), &kn->name) || !nptr)
+		return -1;
+	__builtin_memset(name, 0, CGROUP_NAME_MAX);
+	long n = bpf_probe_read_kernel_str(name, CGROUP_NAME_MAX, nptr);
+	if (n <= 0)
+		return -1;
+	name[CGROUP_NAME_MAX - 1] = 0;
+	long len = n - 1;
+	if (len > CGROUP_NAME_MAX - 1)
+		len = CGROUP_NAME_MAX - 1;
+	return len;
+}
+
 /*
- * Classify the current task by walking its cgroup v2 ancestry.
+ * Classify the current task by walking its cgroup v2 ancestry from the
+ * hierarchy root downward.
  *
  *   - inside kubepods subtree with a registered pod UID -> OWNER_POD
- *   - inside kubepods subtree without registered pod UID -> OWNER_UNKNOWN
+ *   - inside kubepods subtree without registered pod UID -> OWNER_UNREGISTERED
  *     (unregistered/prepare-less Pod = other container, deny)
  *   - outside kubepods subtree -> OWNER_HOST
+ *
+ * Only the first (highest) kubepods root is trusted; the Pod UID must be its
+ * immediate child or the child of its exact QoS component. A truncated walk
+ * that finds no kubepods root is fail-closed (OWNER_UNKNOWN), never Host.
  */
 static __noinline int classify_current(struct classify_result *res)
 {
@@ -292,79 +315,43 @@ static __noinline int classify_current(struct classify_result *res)
 	int in_kubepods = 0;
 	int found_pod = 0;
 	struct pod_uid_key found = {};
-	int prev_kind = COMP_OTHER;
-	struct pod_uid_key prev_pod = {};
-	int prev2_kind = COMP_OTHER;
-	struct pod_uid_key prev2_pod = {};
 
-	char name[96];
+	char name[CGROUP_NAME_MAX];
 
 #pragma clang loop unroll(disable)
-	for (int i = 0; i < UINPUT_DRA_MAX_CGROUP_DEPTH; i++) {
-		int idx = level - i;
-		if (idx < 0)
+	for (int idx = 0; idx < UINPUT_DRA_MAX_CGROUP_DEPTH; idx++) {
+		if (idx > level)
 			break;
-		struct cgroup *node = cgroup_ancestor(cgrp, idx);
-		if (!node) {
+		long len = read_cgroup_name(cgrp, idx, name);
+		if (len < 0) {
 			stat_inc(STAT_CLASS_PATH_READ_FAIL);
 			return -1;
 		}
-		struct kernfs_node *kn = NULL;
-		if (bpf_core_read(&kn, sizeof(kn), &node->kn) || !kn) {
-			stat_inc(STAT_CLASS_PATH_READ_FAIL);
-			return -1;
-		}
-		const char *nptr = NULL;
-		if (bpf_core_read(&nptr, sizeof(nptr), &kn->name) || !nptr) {
-			stat_inc(STAT_CLASS_PATH_READ_FAIL);
-			return -1;
-		}
-		__builtin_memset(name, 0, sizeof(name));
-		long n = bpf_probe_read_kernel_str(name, sizeof(name), nptr);
-		if (n <= 0) {
-			stat_inc(STAT_CLASS_PATH_READ_FAIL);
-			return -1;
-		}
-		name[sizeof(name) - 1] = 0;
-		int len = (int)n - 1;
-		if (len > (int)sizeof(name) - 1)
-			len = (int)sizeof(name) - 1;
+		if (!is_kubepods_root(name, (int)len))
+			continue;
 
-		int cur_kind = COMP_OTHER;
-		struct pod_uid_key cur_pod = {};
-		if (is_kubepods_root(name, len))
-			cur_kind = COMP_KUBEPODS_ROOT;
-		else if (is_qos_component(name, len))
-			cur_kind = COMP_QOS;
-		else if (parse_pod_component(name, len, &cur_pod))
-			cur_kind = COMP_POD;
-
-		if (cur_kind == COMP_KUBEPODS_ROOT) {
-			/*
-			 * Only the immediate child below the kubepods root (or
-			 * its exact QoS slice child) may identify the Pod.
-			 * Walk top-down effectively by letting the highest
-			 * kubepods ancestor win over any nested fake component.
-			 */
-			in_kubepods = 1;
-			found_pod = 0;
-			__builtin_memset(&found, 0, sizeof(found));
-			if (prev_kind == COMP_POD) {
-				__builtin_memcpy(found.b, prev_pod.b,
-						 UINPUT_DRA_UID_LEN);
+		in_kubepods = 1;
+		if (idx + 1 <= level) {
+			len = read_cgroup_name(cgrp, idx + 1, name);
+			if (len < 0) {
+				stat_inc(STAT_CLASS_PATH_READ_FAIL);
+				return -1;
+			}
+			if (parse_pod_component(name, (int)len, &found)) {
 				found_pod = 1;
-			} else if (prev_kind == COMP_QOS &&
-				   prev2_kind == COMP_POD) {
-				__builtin_memcpy(found.b, prev2_pod.b,
-						 UINPUT_DRA_UID_LEN);
-				found_pod = 1;
+			} else if (is_qos_component(name, (int)len) &&
+				   idx + 2 <= level) {
+				len = read_cgroup_name(cgrp, idx + 2, name);
+				if (len < 0) {
+					stat_inc(STAT_CLASS_PATH_READ_FAIL);
+					return -1;
+				}
+				if (parse_pod_component(name, (int)len,
+							&found))
+					found_pod = 1;
 			}
 		}
-
-		prev2_kind = prev_kind;
-		__builtin_memcpy(prev2_pod.b, prev_pod.b, UINPUT_DRA_UID_LEN);
-		prev_kind = cur_kind;
-		__builtin_memcpy(prev_pod.b, cur_pod.b, UINPUT_DRA_UID_LEN);
+		break;
 	}
 
 	/* A walk truncated by the depth cap cannot prove Host ownership. */
