@@ -484,6 +484,9 @@ func (r *UeventRelay) killChildLocked(ch *relayChild) {
 
 // ExtractPodUIDFromCgroupPath parses a /proc/<pid>/cgroup path and returns
 // the canonical Pod UID if present (systemd and cgroupfs driver layouts).
+// Only the first kubepods subtree root is trusted, and the Pod component must
+// be its immediate child (or the child of its exact QoS slice); deeper
+// components merely named kubepods/pod are ignored.
 func ExtractPodUIDFromCgroupPath(cgroupContent string) string {
 	for _, line := range strings.Split(cgroupContent, "\n") {
 		line = strings.TrimSpace(line)
@@ -491,52 +494,80 @@ func ExtractPodUIDFromCgroupPath(cgroupContent string) string {
 			continue
 		}
 		parts := strings.SplitN(line, ":", 3)
-		var path string
+		path := line
 		if len(parts) == 3 {
 			path = parts[2]
-		} else {
-			path = line
 		}
+		var comps []string
 		for _, comp := range strings.Split(path, "/") {
-			if comp == "" {
+			if comp != "" {
+				comps = append(comps, comp)
+			}
+		}
+		for i, comp := range comps {
+			if !isKubepodsRootComponent(comp) {
 				continue
 			}
-			switch {
-			case strings.HasPrefix(comp, "pod"):
-				if uid, ok := parseUIDString(comp[3:], len(comp)-3); ok {
+			if i+1 < len(comps) {
+				if uid, ok := parsePodComponent(comps[i+1]); ok {
 					return uid
 				}
-			case strings.HasPrefix(comp, "kubepods-pod"):
-				uid, l := comp[12:], len(comp)-12
-				if parsed, ok := parseUIDString(uid, l); ok {
-					return parsed
-				}
-			case strings.HasPrefix(comp, "kubepods-burstable-pod"):
-				if parsed, ok := parseUIDString(comp[22:], len(comp)-22); ok {
-					return parsed
-				}
-			case strings.HasPrefix(comp, "kubepods-besteffort-pod"):
-				if parsed, ok := parseUIDString(comp[23:], len(comp)-23); ok {
-					return parsed
+				if isQOSComponent(comps[i+1]) && i+2 < len(comps) {
+					if uid, ok := parsePodComponent(comps[i+2]); ok {
+						return uid
+					}
 				}
 			}
+			break
 		}
 	}
 	return ""
 }
 
-// parseUIDString parses exactly 36 UID chars at the start of s (len is
-// len(s)), allowing '-' or '_' separators and an optional ".slice" suffix.
-func parseUIDString(s string, length int) (string, bool) {
-	if length < 36 || len(s) < 36 {
-		return "", false
+func isKubepodsRootComponent(comp string) bool {
+	return comp == "kubepods" || comp == "kubepods.slice"
+}
+
+func isQOSComponent(comp string) bool {
+	switch comp {
+	case "burstable", "besteffort", "kubepods-burstable.slice", "kubepods-besteffort.slice":
+		return true
 	}
-	cand := []byte(s[:36])
-	if len(s) > 36 {
-		if s[36] != '.' && s[36] != 0 {
+	return false
+}
+
+func parsePodComponent(comp string) (string, bool) {
+	switch {
+	case strings.HasPrefix(comp, "pod"):
+		if len(comp) != 3+36 {
 			return "", false
 		}
+		return parseUIDExact(comp[3:])
+	case strings.HasPrefix(comp, "kubepods-pod"):
+		if len(comp) != 12+36+6 || !strings.HasSuffix(comp, ".slice") {
+			return "", false
+		}
+		return parseUIDExact(comp[12:48])
+	case strings.HasPrefix(comp, "kubepods-burstable-pod"):
+		if len(comp) != 22+36+6 || !strings.HasSuffix(comp, ".slice") {
+			return "", false
+		}
+		return parseUIDExact(comp[22:58])
+	case strings.HasPrefix(comp, "kubepods-besteffort-pod"):
+		if len(comp) != 23+36+6 || !strings.HasSuffix(comp, ".slice") {
+			return "", false
+		}
+		return parseUIDExact(comp[23:59])
 	}
+	return "", false
+}
+
+// parseUIDExact parses exactly 36 UID chars, allowing '-' or '_' separators.
+func parseUIDExact(s string) (string, bool) {
+	if len(s) != 36 {
+		return "", false
+	}
+	cand := []byte(s)
 	for i := 0; i < 36; i++ {
 		switch i {
 		case 8, 13, 18, 23:

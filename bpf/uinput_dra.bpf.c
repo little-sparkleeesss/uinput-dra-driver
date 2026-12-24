@@ -87,28 +87,72 @@ static __always_inline int hexval(char c)
 	return -1;
 }
 
-static __always_inline int is_kubepods_component(const char *s, int len)
+enum cgroup_comp_kind {
+	COMP_OTHER = 0,
+	COMP_KUBEPODS_ROOT,
+	COMP_QOS,
+	COMP_POD,
+};
+
+static __always_inline int starts_kubepods(const char *s)
+{
+	return s[0] == 'k' && s[1] == 'u' && s[2] == 'b' && s[3] == 'e' &&
+	       s[4] == 'p' && s[5] == 'o' && s[6] == 'd' && s[7] == 's';
+}
+
+static __always_inline int has_slice_suffix(const char *s, int pos)
+{
+	return s[pos] == '.' && s[pos + 1] == 's' && s[pos + 2] == 'l' &&
+	       s[pos + 3] == 'i' && s[pos + 4] == 'c' && s[pos + 5] == 'e';
+}
+
+/* Only the cgroup subtree roots created by kubelet count as kubepods. */
+static __always_inline int is_kubepods_root(const char *s, int len)
 {
 	if (len < 8)
 		return 0;
-	if (s[0] != 'k' || s[1] != 'u' || s[2] != 'b' || s[3] != 'e' ||
-	    s[4] != 'p' || s[5] != 'o' || s[6] != 'd' || s[7] != 's')
+	if (!starts_kubepods(s))
 		return 0;
 	if (len == 8)
 		return 1;
-	return s[8] == '.' || s[8] == '-';
+	if (len != 14)
+		return 0;
+	return s[8] == '.' && has_slice_suffix(s, 8);
 }
 
-/*
- * Validate/parse an RFC4122-style 36-char UID at s[pos].
- * Accepts '-' or '_' as separators (systemd escapes '-') and requires the
- * component to end right after the UID or to continue with ".slice".
- */
-static __always_inline int parse_uid_at(const char *s, int len, int pos,
-					struct pod_uid_key *out)
+/* QoS intermediates directly below the kubepods root (both drivers). */
+static __always_inline int is_qos_component(const char *s, int len)
 {
-	if (pos < 0 || pos + 36 > len)
-		return 0;
+	if (len == 9)
+		return s[0] == 'b' && s[1] == 'u' && s[2] == 'r' && s[3] == 's' &&
+		       s[4] == 't' && s[5] == 'a' && s[6] == 'b' && s[7] == 'l' &&
+		       s[8] == 'e';
+	if (len == 10)
+		return s[0] == 'b' && s[1] == 'e' && s[2] == 's' && s[3] == 't' &&
+		       s[4] == 'e' && s[5] == 'f' && s[6] == 'f' && s[7] == 'o' &&
+		       s[8] == 'r' && s[9] == 't';
+	if (len == 24) {
+		if (!starts_kubepods(s) || s[8] != '-')
+			return 0;
+		return s[9] == 'b' && s[10] == 'u' && s[11] == 'r' &&
+		       s[12] == 's' && s[13] == 't' && s[14] == 'a' &&
+		       s[15] == 'b' && s[16] == 'l' && s[17] == 'e' &&
+		       has_slice_suffix(s, 18);
+	}
+	if (len == 25) {
+		if (!starts_kubepods(s) || s[8] != '-')
+			return 0;
+		return s[9] == 'b' && s[10] == 'e' && s[11] == 's' &&
+		       s[12] == 't' && s[13] == 'e' && s[14] == 'f' &&
+		       s[15] == 'f' && s[16] == 'o' && s[17] == 'r' &&
+		       s[18] == 't' && has_slice_suffix(s, 19);
+	}
+	return 0;
+}
+
+static __always_inline int parse_uid_core(const char *s, int pos,
+					  struct pod_uid_key *out)
+{
 	char c = s[pos + 8];
 	if (c != '-' && c != '_')
 		return 0;
@@ -121,11 +165,6 @@ static __always_inline int parse_uid_at(const char *s, int len, int pos,
 	c = s[pos + 23];
 	if (c != '-' && c != '_')
 		return 0;
-	if (pos + 36 < len) {
-		c = s[pos + 36];
-		if (c != '.' && c != '\0')
-			return 0;
-	}
 
 	__u8 t[16];
 
@@ -161,42 +200,42 @@ static __always_inline int parse_uid_at(const char *s, int len, int pos,
 }
 
 /*
- * Extract a Pod UID from one named cgroup component.
- * Supports:
+ * Parse one exact Pod component (no prefix/suffix variations accepted):
  *   cgroupfs driver: "pod<uid>"
  *   systemd driver:  "kubepods-pod<uid>.slice",
  *                    "kubepods-burstable-pod<uid>.slice",
  *                    "kubepods-besteffort-pod<uid>.slice"
- * ("kubepods-" is 9 chars, "burstable-" 10, "besteffort-" 11.)
+ * The caller must also verify the component sits at the expected depth
+ * immediately below the kubepods root (or its QoS child); accepting such a
+ * component anywhere in the ancestry would let a container spoof another
+ * Pod UID by creating a child cgroup with a crafted name.
  */
 static __noinline int parse_pod_component(const char *s, int len,
 					  struct pod_uid_key *out)
 {
-	if (len >= 3 && s[0] == 'p' && s[1] == 'o' && s[2] == 'd')
-		return parse_uid_at(s, len, 3, out);
+	if (len == 3 + 36 && s[0] == 'p' && s[1] == 'o' && s[2] == 'd')
+		return parse_uid_core(s, 3, out);
 
-	if (len < 12)
+	if (len < 12 || !starts_kubepods(s) || s[8] != '-')
 		return 0;
-	if (!(s[0] == 'k' && s[1] == 'u' && s[2] == 'b' && s[3] == 'e' &&
-	      s[4] == 'p' && s[5] == 'o' && s[6] == 'd' && s[7] == 's' &&
-	      s[8] == '-'))
-		return 0;
-	if (s[9] == 'p' && s[10] == 'o' && s[11] == 'd')
-		return parse_uid_at(s, len, 12, out);
-	if (len < 22)
-		return 0;
-	if (s[9] == 'b' && s[10] == 'u' && s[11] == 'r' && s[12] == 's' &&
-	    s[13] == 't' && s[14] == 'a' && s[15] == 'b' && s[16] == 'l' &&
-	    s[17] == 'e' && s[18] == '-' && s[19] == 'p' && s[20] == 'o' &&
-	    s[21] == 'd')
-		return parse_uid_at(s, len, 22, out);
-	if (len < 23)
-		return 0;
-	if (s[9] == 'b' && s[10] == 'e' && s[11] == 's' && s[12] == 't' &&
-	    s[13] == 'e' && s[14] == 'f' && s[15] == 'f' && s[16] == 'o' &&
-	    s[17] == 'r' && s[18] == 't' && s[19] == '-' && s[20] == 'p' &&
-	    s[21] == 'o' && s[22] == 'd')
-		return parse_uid_at(s, len, 23, out);
+
+	if (len == 12 + 36 + 6 && s[9] == 'p' && s[10] == 'o' &&
+	    s[11] == 'd' && has_slice_suffix(s, 12 + 36))
+		return parse_uid_core(s, 12, out);
+
+	if (len == 22 + 36 + 6 && s[9] == 'b' && s[10] == 'u' &&
+	    s[11] == 'r' && s[12] == 's' && s[13] == 't' && s[14] == 'a' &&
+	    s[15] == 'b' && s[16] == 'l' && s[17] == 'e' && s[18] == '-' &&
+	    s[19] == 'p' && s[20] == 'o' && s[21] == 'd' &&
+	    has_slice_suffix(s, 22 + 36))
+		return parse_uid_core(s, 22, out);
+
+	if (len == 23 + 36 + 6 && s[9] == 'b' && s[10] == 'e' &&
+	    s[11] == 's' && s[12] == 't' && s[13] == 'e' && s[14] == 'f' &&
+	    s[15] == 'f' && s[16] == 'o' && s[17] == 'r' && s[18] == 't' &&
+	    s[19] == '-' && s[20] == 'p' && s[21] == 'o' && s[22] == 'd' &&
+	    has_slice_suffix(s, 23 + 36))
+		return parse_uid_core(s, 23, out);
 	return 0;
 }
 
@@ -253,6 +292,10 @@ static __noinline int classify_current(struct classify_result *res)
 	int in_kubepods = 0;
 	int found_pod = 0;
 	struct pod_uid_key found = {};
+	int prev_kind = COMP_OTHER;
+	struct pod_uid_key prev_pod = {};
+	int prev2_kind = COMP_OTHER;
+	struct pod_uid_key prev2_pod = {};
 
 	char name[96];
 
@@ -262,30 +305,72 @@ static __noinline int classify_current(struct classify_result *res)
 		if (idx < 0)
 			break;
 		struct cgroup *node = cgroup_ancestor(cgrp, idx);
-		if (!node)
-			continue;
+		if (!node) {
+			stat_inc(STAT_CLASS_PATH_READ_FAIL);
+			return -1;
+		}
 		struct kernfs_node *kn = NULL;
-		bpf_core_read(&kn, sizeof(kn), &node->kn);
-		if (!kn)
-			continue;
+		if (bpf_core_read(&kn, sizeof(kn), &node->kn) || !kn) {
+			stat_inc(STAT_CLASS_PATH_READ_FAIL);
+			return -1;
+		}
 		const char *nptr = NULL;
-		bpf_core_read(&nptr, sizeof(nptr), &kn->name);
-		if (!nptr)
-			continue;
+		if (bpf_core_read(&nptr, sizeof(nptr), &kn->name) || !nptr) {
+			stat_inc(STAT_CLASS_PATH_READ_FAIL);
+			return -1;
+		}
 		__builtin_memset(name, 0, sizeof(name));
 		long n = bpf_probe_read_kernel_str(name, sizeof(name), nptr);
 		if (n <= 0) {
 			stat_inc(STAT_CLASS_PATH_READ_FAIL);
-			continue;
+			return -1;
 		}
 		name[sizeof(name) - 1] = 0;
 		int len = (int)n - 1;
 		if (len > (int)sizeof(name) - 1)
 			len = (int)sizeof(name) - 1;
-		if (is_kubepods_component(name, len))
+
+		int cur_kind = COMP_OTHER;
+		struct pod_uid_key cur_pod = {};
+		if (is_kubepods_root(name, len))
+			cur_kind = COMP_KUBEPODS_ROOT;
+		else if (is_qos_component(name, len))
+			cur_kind = COMP_QOS;
+		else if (parse_pod_component(name, len, &cur_pod))
+			cur_kind = COMP_POD;
+
+		if (cur_kind == COMP_KUBEPODS_ROOT) {
+			/*
+			 * Only the immediate child below the kubepods root (or
+			 * its exact QoS slice child) may identify the Pod.
+			 * Walk top-down effectively by letting the highest
+			 * kubepods ancestor win over any nested fake component.
+			 */
 			in_kubepods = 1;
-		if (!found_pod && parse_pod_component(name, len, &found))
-			found_pod = 1;
+			found_pod = 0;
+			__builtin_memset(&found, 0, sizeof(found));
+			if (prev_kind == COMP_POD) {
+				__builtin_memcpy(found.b, prev_pod.b,
+						 UINPUT_DRA_UID_LEN);
+				found_pod = 1;
+			} else if (prev_kind == COMP_QOS &&
+				   prev2_kind == COMP_POD) {
+				__builtin_memcpy(found.b, prev2_pod.b,
+						 UINPUT_DRA_UID_LEN);
+				found_pod = 1;
+			}
+		}
+
+		prev2_kind = prev_kind;
+		__builtin_memcpy(prev2_pod.b, prev_pod.b, UINPUT_DRA_UID_LEN);
+		prev_kind = cur_kind;
+		__builtin_memcpy(prev_pod.b, cur_pod.b, UINPUT_DRA_UID_LEN);
+	}
+
+	/* A walk truncated by the depth cap cannot prove Host ownership. */
+	if (!in_kubepods && level >= UINPUT_DRA_MAX_CGROUP_DEPTH) {
+		stat_inc(STAT_CLASS_PATH_READ_FAIL);
+		return -1;
 	}
 
 	if (in_kubepods) {
@@ -299,8 +384,8 @@ static __noinline int classify_current(struct classify_result *res)
 				return 0;
 			}
 		}
-		/* kubepods subtree without a registered Pod UID: not host, never
-		 * treated as Host by LSM or the handler-isolation module. */
+		/* kubepods subtree without a registered Pod UID: not Host,
+		 * never treated as Host by LSM or the isolation module. */
 		res->kind = OWNER_UNREGISTERED;
 		stat_inc(STAT_CLASS_OTHER);
 		return 0;
@@ -659,18 +744,28 @@ static __always_inline int owner_matches(struct minor_owner *rec,
 SEC("lsm/file_open")
 int BPF_PROG(uinput_lsm_file_open, struct file *file)
 {
-	if (!file)
-		return 0;
+	if (!file) {
+		stat_inc(STAT_CLASS_PATH_READ_FAIL);
+		return -13;
+	}
 	struct inode *inode = NULL;
-	bpf_core_read(&inode, sizeof(inode), &file->f_inode);
-	if (!inode)
-		return 0;
+	if (bpf_core_read(&inode, sizeof(inode), &file->f_inode) != 0 ||
+	    !inode) {
+		stat_inc(STAT_CLASS_PATH_READ_FAIL);
+		return -13;
+	}
 	umode_t mode = 0;
-	bpf_core_read(&mode, sizeof(mode), &inode->i_mode);
+	if (bpf_core_read(&mode, sizeof(mode), &inode->i_mode) != 0) {
+		stat_inc(STAT_CLASS_PATH_READ_FAIL);
+		return -13;
+	}
 	if ((mode & 0170000) != 0020000)
 		return 0;
 	__u32 rdev = 0;
-	bpf_core_read(&rdev, sizeof(rdev), &inode->i_rdev);
+	if (bpf_core_read(&rdev, sizeof(rdev), &inode->i_rdev) != 0) {
+		stat_inc(STAT_CLASS_PATH_READ_FAIL);
+		return -13;
+	}
 	if ((rdev >> 20) != INPUT_MAJOR)
 		return 0;
 	__u32 minor = rdev & 0xfffff;
