@@ -330,7 +330,7 @@ func (p *Plugin) reconcileLocked(ctx context.Context) {
 		logger.Error(rerr, "Reconcile：释放状态锁失败")
 	}
 
-	p.reconcileStaleAgentPairs(ctx)
+	p.reconcileAgentPairs(ctx)
 }
 
 type agentPair struct {
@@ -338,63 +338,100 @@ type agentPair struct {
 	claimUID string
 }
 
-func (p *Plugin) reconcileStaleAgentPairs(ctx context.Context) {
+func sortAgentPairs(pairs []agentPair) {
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].claimUID != pairs[j].claimUID {
+			return pairs[i].claimUID < pairs[j].claimUID
+		}
+		return pairs[i].podUID < pairs[j].podUID
+	})
+}
+
+// reconcileAgentPairs synchronizes the agent's registrations with
+// plugin-state.json in both directions: stale (pod, claim) pairs are removed,
+// and desired pairs missing from the agent (for example after agent-state.json
+// was lost or corrupted and ReconcileMap cleared the BPF pods map) are
+// registered again.
+func (p *Plugin) reconcileAgentPairs(ctx context.Context) {
 	logger := p.log(ctx)
 	status, err := p.agentStatus(ctx)
 	if err != nil {
-		logger.Error(err, "Reconcile：为清理过期登记查询 agent 状态失败")
+		logger.Error(err, "Reconcile：为同步 agent 登记查询 agent 状态失败")
 		return
 	}
-	seen := make(map[agentPair]struct{})
-	var candidates []agentPair
+
+	actual := make(map[agentPair]struct{})
 	for podUID, claims := range status.RegisteredPods {
+		if podUID == "" {
+			continue
+		}
 		for _, claimUID := range claims {
 			if claimUID == "" {
 				continue
 			}
-			pair := agentPair{podUID: podUID, claimUID: claimUID}
-			if _, ok := seen[pair]; ok {
-				continue
-			}
-			seen[pair] = struct{}{}
-			candidates = append(candidates, pair)
+			actual[agentPair{podUID: podUID, claimUID: claimUID}] = struct{}{}
 		}
 	}
-	if len(candidates) == 0 {
-		return
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].claimUID != candidates[j].claimUID {
-			return candidates[i].claimUID < candidates[j].claimUID
-		}
-		return candidates[i].podUID < candidates[j].podUID
-	})
 
 	lk, err := p.lockState()
 	if err != nil {
-		logger.Error(err, "Reconcile：为清理 agent (pod, claim) 对锁定状态失败")
+		logger.Error(err, "Reconcile：为同步 agent (pod, claim) 对锁定状态失败")
 		return
 	}
 	defer func() {
 		if rerr := lk.release(); rerr != nil {
-			logger.Error(rerr, "Reconcile：清理 agent (pod, claim) 对后释放状态锁失败")
+			logger.Error(rerr, "Reconcile：同步 agent (pod, claim) 对后释放状态锁失败")
 		}
 	}()
 	st, _, err := p.loadStateLocked()
 	if err != nil {
-		logger.Error(err, "Reconcile：为清理 agent (pod, claim) 对加载状态失败")
+		logger.Error(err, "Reconcile：为同步 agent (pod, claim) 对加载状态失败")
 		return
 	}
-	for _, pair := range candidates {
-		if _, ok := st.Claims[pair.claimUID]; ok {
+
+	desired := make(map[agentPair]struct{})
+	for claimUID, rec := range st.Claims {
+		if rec == nil || claimUID == "" {
 			continue
 		}
+		for _, podUID := range rec.Pods {
+			if podUID == "" {
+				continue
+			}
+			desired[agentPair{podUID: podUID, claimUID: claimUID}] = struct{}{}
+		}
+	}
+
+	var stale, missing []agentPair
+	for pair := range actual {
+		if _, ok := desired[pair]; !ok {
+			stale = append(stale, pair)
+		}
+	}
+	for pair := range desired {
+		if _, ok := actual[pair]; !ok {
+			missing = append(missing, pair)
+		}
+	}
+	sortAgentPairs(stale)
+	sortAgentPairs(missing)
+
+	for _, pair := range stale {
 		if err := p.agentUnregister(ctx, pair.podUID, pair.claimUID); err != nil {
 			logger.Error(err, "Reconcile：注销过期的 agent (pod, claim) 对失败",
 				"podUID", pair.podUID, "claimUID", pair.claimUID)
 			continue
 		}
 		logger.Info("Reconcile：已清理过期的 agent 登记",
+			"podUID", pair.podUID, "claimUID", pair.claimUID)
+	}
+	for _, pair := range missing {
+		if err := p.agentRegister(ctx, pair.podUID, pair.claimUID); err != nil {
+			logger.Error(err, "Reconcile：恢复缺失的 agent (pod, claim) 登记失败",
+				"podUID", pair.podUID, "claimUID", pair.claimUID)
+			continue
+		}
+		logger.Info("Reconcile：已恢复缺失的 agent 登记",
 			"podUID", pair.podUID, "claimUID", pair.claimUID)
 	}
 }

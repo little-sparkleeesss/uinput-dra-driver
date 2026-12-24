@@ -175,6 +175,12 @@ func (a *fakeAgent) preRegister(pod, claim string) {
 	a.registered[pod][claim] = true
 }
 
+func (a *fakeAgent) clearRegistrations() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.registered = map[string]map[string]bool{}
+}
+
 func (a *fakeAgent) isRegistered(pod, claim string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()

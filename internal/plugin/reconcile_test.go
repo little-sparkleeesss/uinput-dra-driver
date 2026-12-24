@@ -258,6 +258,8 @@ func TestReconcileStaleAgentPairs(t *testing.T) {
 	env.agent.preRegister("pod-stale", "claim-stale")
 	env.agent.preRegister("pod-stale", "claim-stale-2")
 	env.agent.preRegister("pod-stale-2", "claim-other")
+	// A stale pod paired with a still-valid claim must also be removed.
+	env.agent.preRegister("pod-stale-3", "claim-uid-1")
 
 	env.plugin.ReconcileOnce(env.ctx())
 
@@ -268,6 +270,7 @@ func TestReconcileStaleAgentPairs(t *testing.T) {
 		{podUID: "pod-stale", claimUID: "claim-stale"},
 		{podUID: "pod-stale", claimUID: "claim-stale-2"},
 		{podUID: "pod-stale-2", claimUID: "claim-other"},
+		{podUID: "pod-stale-3", claimUID: "claim-uid-1"},
 	} {
 		if env.agent.isRegistered(pair.podUID, pair.claimUID) {
 			t.Fatalf("stale pair %v not removed", pair)
@@ -277,6 +280,39 @@ func TestReconcileStaleAgentPairs(t *testing.T) {
 	if st.Claims["claim-uid-1"] == nil {
 		t.Fatalf("valid state claim removed")
 	}
+}
+
+func TestReconcileRepairsMissingAgentRegistrations(t *testing.T) {
+	t.Run("agent state lost", func(t *testing.T) {
+		env, _, _ := setupPreparedClaim(t)
+		env.agent.clearRegistrations()
+		env.plugin.ReconcileOnce(env.ctx())
+		if !env.agent.isRegistered("pod-uid-1", "claim-uid-1") {
+			t.Fatalf("missing agent registration not repaired")
+		}
+		st := env.readState()
+		if st.Claims["claim-uid-1"] == nil {
+			t.Fatalf("plugin state changed unexpectedly: %#v", st)
+		}
+		if _, err := os.Stat(cdi.SpecPath(env.cdiDir)); err != nil {
+			t.Fatalf("CDI spec missing after repair: %v", err)
+		}
+	})
+
+	t.Run("repair retries after agent failure", func(t *testing.T) {
+		env, _, _ := setupPreparedClaim(t)
+		env.agent.clearRegistrations()
+		env.agent.setFailRegister("pod-uid-1", "claim-uid-1", errors.New("agent busy"))
+		env.plugin.ReconcileOnce(env.ctx())
+		if env.agent.isRegistered("pod-uid-1", "claim-uid-1") {
+			t.Fatalf("registration succeeded despite injected failure")
+		}
+		env.agent.setFailRegister("pod-uid-1", "claim-uid-1", nil)
+		env.plugin.ReconcileOnce(env.ctx())
+		if !env.agent.isRegistered("pod-uid-1", "claim-uid-1") {
+			t.Fatalf("registration not repaired on retry")
+		}
+	})
 }
 
 func TestReconcileEmptyStateCleansStalePairsAndCDI(t *testing.T) {

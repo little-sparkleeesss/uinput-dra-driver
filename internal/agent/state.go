@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
+	"k8s.io/klog/v2"
 
 	"uinput-dra-driver/internal/agentapi"
 )
@@ -112,12 +114,28 @@ func (s *StateStore) loadFile() (*AgentState, error) {
 	}
 	var st AgentState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return nil, fmt.Errorf("解析状态文件 %s 失败：%w", s.path, err)
+		return s.quarantineCorruptFile(fmt.Errorf("解析状态文件 %s 失败：%w", s.path, err))
+	}
+	if st.Version != stateVersion {
+		return s.quarantineCorruptFile(fmt.Errorf("状态文件 %s 的版本 %d 不受支持（期望 %d）", s.path, st.Version, stateVersion))
 	}
 	if st.Pods == nil {
 		st.Pods = map[string]*PodState{}
 	}
 	return &st, nil
+}
+
+// quarantineCorruptFile moves an unreadable or unsupported state file aside
+// and starts from an empty state. The plugin's reconcile loop re-registers the
+// missing (pod, claim) pairs, so the BPF pods map is rebuilt without operator
+// intervention while the original file is kept for diagnosis.
+func (s *StateStore) quarantineCorruptFile(cause error) (*AgentState, error) {
+	backup := fmt.Sprintf("%s.corrupt-%s", s.path, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(s.path, backup); err != nil {
+		return nil, fmt.Errorf("%w；隔离损坏状态文件到 %s 失败：%v", cause, backup, err)
+	}
+	klog.ErrorS(cause, "agent 状态文件损坏；已隔离并重建为空状态", "path", s.path, "backup", backup)
+	return &AgentState{BootID: s.bootID, Version: stateVersion, Pods: map[string]*PodState{}}, nil
 }
 
 func (s *StateStore) saveFile(st *AgentState) error {
