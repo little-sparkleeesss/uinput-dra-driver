@@ -1,0 +1,81 @@
+# SELinux policy module for uinput-dra containers (Fedora 45 targeted policy).
+#
+# Verified on Fedora 45 with SELinux Enforcing (see deploy/selinux/README.md).
+# Build the policy package with checkmodule/semodule_package; the generated
+# deploy/selinux/uinput_dra.pp is a build artifact and is not committed.
+# Installation is manual: run `deploy/host/install.sh --selinux` on the node
+# (prefers the prebuilt .pp when present, otherwise builds this source), or
+# `semodule -i <package>`.
+#
+# Purpose: allow unprivileged containers (domain container_t) to use the
+# input devices injected by the DRA/CDI flow:
+#   - /dev/input/eventN (host /dev/input bind mount)  -> event_device_t
+#   - /dev/uinput                                      -> event_device_t
+#   - /dev/uhid                                        -> uhid_device_t
+#   - /run/udev read-only bind mount                   -> udev_var_run_t
+#   - container-side /dev nodes created by runc/CDI are labeled container_file_t
+#     and are already covered by the base container-selinux policy.
+#
+# This policy is an *additional* permission check layered under/over the BPF
+# LSM ownership checks and the runc wrapper device cgroup rules; it never
+# replaces them. It intentionally does NOT grant access to mouse_device_t
+# (/dev/input/mice), joydev devices or other host device types.
+#
+# Build (checkpolicy):
+#   checkmodule -M -m -o uinput_dra.mod uinput-dra.te
+#   semodule_package -o uinput_dra.pp -m uinput_dra.mod
+#   semodule -i uinput_dra.pp
+# Remove:
+#   semodule -r uinput_dra
+
+module uinput_dra 1.0;
+
+require {
+    type container_t;
+    type device_t;
+    type event_device_t;
+    type uhid_device_t;
+    type udev_var_run_t;
+    class chr_file { create getattr ioctl lock map open read unlink write };
+    class dir { add_name getattr open read remove_name search write };
+    class file { getattr map open read };
+    class lnk_file { getattr read };
+}
+
+# --- evdev event devices (/dev/input/eventN) and /dev/uinput ---------------
+# Opening/reading/writing/ioctl on injected or bind-mounted input devices.
+# SELinux checks open + read/write/ioctl/map/lock on the chr_file.
+allow container_t event_device_t:chr_file { getattr ioctl lock map open read write };
+
+# Bind-mounted /dev/input directory (and by-id/by-path subdirectories) if
+# labeled event_device_t. Needed to enumerate event nodes.
+allow container_t event_device_t:dir { getattr open read search };
+
+# /dev/input directory itself is commonly labeled device_t in the base policy;
+# allow only directory traversal/listing (no chr_file access to device_t).
+# Verify the actual directory label on the node (ls -Zd /dev/input) and drop
+# this rule if it is event_device_t.
+allow container_t device_t:dir { getattr open read search };
+
+# --- /dev/uhid --------------------------------------------------------------
+allow container_t uhid_device_t:chr_file { getattr ioctl lock map open read write };
+
+# --- /run/udev read-only ----------------------------------------------------
+# libudev/libinput read /run/udev/data/* (and follow the directory tree) to
+# obtain device properties. Strictly read-only: no write/create/unlink/rename.
+allow container_t udev_var_run_t:dir { getattr open read search };
+allow container_t udev_var_run_t:file { getattr map open read };
+allow container_t udev_var_run_t:lnk_file { getattr read };
+
+# --- Container-side device nodes --------------------------------------------
+# Injected /dev/uinput and /dev/uhid and test device nodes created inside the
+# container are labeled container_file_t (no container_devtmpfs_t type exists
+# in Fedora 45 targeted policy). Base container-selinux already allows
+# container_t create/read/write/ioctl on container_file_t (svirt_sandbox_domain)
+# and capability mknod, so no extra rule is required here.
+
+# Not granted on purpose:
+#   - mouse_device_t (/dev/input/mice) / joydev / legacy aggregated handlers
+#   - host block devices or any other device types
+#   - write access to /run/udev
+#   - any bypass of the BPF LSM ownership check or device cgroup rules

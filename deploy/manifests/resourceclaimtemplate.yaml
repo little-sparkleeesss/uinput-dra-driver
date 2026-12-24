@@ -1,0 +1,17 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: uinput-input
+  namespace: default
+spec:
+  spec:
+    devices:
+      requests:
+        - name: input
+          exactly:
+            deviceClassName: uinput-input
+            allocationMode: ExactCount
+            count: 1
+            capacity:
+              requests:
+                sessions: "1"

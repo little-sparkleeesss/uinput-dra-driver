@@ -1,0 +1,213 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: uinput-dra-agent
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: uinput-dra-agent
+    app.kubernetes.io/component: agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: uinput-dra-agent
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: uinput-dra-agent
+        app.kubernetes.io/component: agent
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 30
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+        effect: NoSchedule
+      - key: CriticalAddonsOnly
+        operator: Exists
+      containers:
+      - name: agent
+        image: docker.io/library/uinput-dra-node:v1
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/uinput-dra-agent"]
+        args:
+        - "--state-dir=/var/lib/uinput-dra"
+        - "--socket=/var/lib/uinput-dra/agent.sock"
+        - "--bpf-pin-dir=/sys/fs/bpf/uinput-dra"
+        - "--sysfs-root=/host/sys"
+        - "--proc-root=/proc"
+        - "--btf-file=/host/sys/kernel/btf/vmlinux"
+        - "--host-dev-dir=/host/dev"
+        - "--host-group-file=/host/etc/group"
+        - "--host-udev-dir=/host/run/udev"
+        - "--handler-isolation=auto"
+        - "--module-dev=/host/dev/uinput_dra_handler"
+        - "--uevent-relay=true"
+        - "-v=1"
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          seLinuxOptions:
+            type: spc_t
+        volumeMounts:
+        - name: host-sys
+          mountPath: /host/sys
+          readOnly: true
+        - name: host-dev
+          mountPath: /host/dev
+          readOnly: true
+        - name: host-udev
+          mountPath: /host/run/udev
+          readOnly: true
+        - name: host-group
+          mountPath: /host/etc/group
+          readOnly: true
+        - name: bpf-fs
+          mountPath: /sys/fs/bpf
+        - name: state
+          mountPath: /var/lib/uinput-dra
+      volumes:
+      - name: host-sys
+        hostPath:
+          path: /sys
+          type: Directory
+      - name: host-dev
+        hostPath:
+          path: /dev
+          type: Directory
+      - name: host-udev
+        hostPath:
+          path: /run/udev
+          type: Directory
+      - name: host-group
+        hostPath:
+          path: /etc/group
+          type: File
+      - name: bpf-fs
+        hostPath:
+          path: /sys/fs/bpf
+          type: Directory
+      - name: state
+        hostPath:
+          path: /var/lib/uinput-dra
+          type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: uinput-dra-node
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: uinput-dra-node
+    app.kubernetes.io/component: plugin
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: uinput-dra-node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: uinput-dra-node
+        app.kubernetes.io/component: plugin
+    spec:
+      serviceAccountName: uinput-dra-node
+      terminationGracePeriodSeconds: 30
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+        effect: NoSchedule
+      - key: CriticalAddonsOnly
+        operator: Exists
+      containers:
+      - name: plugin
+        image: docker.io/library/uinput-dra-node:v1
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/uinput-dra-plugin"]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        args:
+        - "--node-name=$(NODE_NAME)"
+        - "--state-dir=/var/lib/uinput-dra"
+        - "--agent-socket=/var/lib/uinput-dra/agent.sock"
+        - "--cdi-dir=/var/run/cdi"
+        - "--plugin-dir=/var/lib/kubelet/plugins/uinput-dra"
+        - "--registrar-dir=/var/lib/kubelet/plugins_registry"
+        - "--host-dev-dir=/host/dev"
+        - "--host-group-file=/host/etc/group"
+        - "--host-udev-dir=/host/run/udev"
+        - "--capacity=64"
+        - "--reconcile-interval=2s"
+        - "-v=1"
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+          seLinuxOptions:
+            type: spc_t
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/uinput-dra
+        - name: cdi
+          mountPath: /var/run/cdi
+        - name: kubelet-plugins
+          mountPath: /var/lib/kubelet/plugins
+        - name: kubelet-registry
+          mountPath: /var/lib/kubelet/plugins_registry
+        - name: host-dev
+          mountPath: /host/dev
+          readOnly: true
+        - name: host-udev
+          mountPath: /host/run/udev
+          readOnly: true
+        - name: host-group
+          mountPath: /host/etc/group
+          readOnly: true
+      volumes:
+      - name: host-dev
+        hostPath:
+          path: /dev
+          type: Directory
+      - name: host-udev
+        hostPath:
+          path: /run/udev
+          type: Directory
+      - name: host-group
+        hostPath:
+          path: /etc/group
+          type: File
+      - name: state
+        hostPath:
+          path: /var/lib/uinput-dra
+          type: DirectoryOrCreate
+      - name: cdi
+        hostPath:
+          path: /var/run/cdi
+          type: DirectoryOrCreate
+      - name: kubelet-plugins
+        hostPath:
+          path: /var/lib/kubelet/plugins
+          type: Directory
+      - name: kubelet-registry
+        hostPath:
+          path: /var/lib/kubelet/plugins_registry
+          type: Directory
