@@ -110,10 +110,11 @@ func (b *BPFManager) Start() (*StartResult, error) {
 
 	// Create or reuse pinned maps.
 	sizes := map[string]uint32{
-		"pods":        b.cfg.PodMapSize,
-		"hid_creator": b.cfg.HidMapSize,
-		"input_owner": b.cfg.InputMapSize,
-		"minor_owner": b.cfg.MinorMapSize,
+		"pods":             b.cfg.PodMapSize,
+		"hid_creator":      b.cfg.HidMapSize,
+		"input_owner":      b.cfg.InputMapSize,
+		"minor_owner":      b.cfg.MinorMapSize,
+		"minor_last_owner": b.cfg.MinorMapSize,
 	}
 	replacements := make(map[string]*ebpf.Map, len(spec.Maps))
 	newMaps := make([]*ebpf.Map, 0, len(spec.Maps))
@@ -607,13 +608,23 @@ func (b *BPFManager) Owners() ([]agentapi.OwnerRecord, error) {
 	return out, nil
 }
 
-// LookupMinor returns the ownership record for a minor, or nil if absent.
+// LookupMinor returns the live ownership record for a minor, or nil if absent.
 func (b *BPFManager) LookupMinor(minor uint32) (*minorOwner, error) {
+	return b.lookupMinorFrom("minor_owner", minor)
+}
+
+// LookupMinorLast returns the last recorded owner of a removed minor, or nil
+// if absent. It is used by the uevent relay after the live record is deleted.
+func (b *BPFManager) LookupMinorLast(minor uint32) (*minorOwner, error) {
+	return b.lookupMinorFrom("minor_last_owner", minor)
+}
+
+func (b *BPFManager) lookupMinorFrom(mapName string, minor uint32) (*minorOwner, error) {
 	b.mu.RLock()
-	m := b.maps["minor_owner"]
+	m := b.maps[mapName]
 	b.mu.RUnlock()
 	if m == nil {
-		return nil, errors.New("minor_owner map 未加载")
+		return nil, fmt.Errorf("%s map 未加载", mapName)
 	}
 	var val minorOwner
 	if err := m.Lookup(&minor, &val); err != nil {
@@ -670,7 +681,7 @@ func (b *BPFManager) MapCounts() map[string]agentapi.MapStats {
 				if !iter.Next(&k, &v) {
 					goto done
 				}
-			case "minor_owner":
+			case "minor_owner", "minor_last_owner":
 				var k uint32
 				var v minorOwner
 				if !iter.Next(&k, &v) {

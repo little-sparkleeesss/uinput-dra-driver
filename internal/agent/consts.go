@@ -73,7 +73,7 @@ var statNames = []string{
 	StatClassPathReadFail:        "class_path_read_fail",
 }
 
-var mapNames = []string{"pods", "hid_creator", "input_owner", "minor_owner", "stats", "state"}
+var mapNames = []string{"pods", "hid_creator", "input_owner", "minor_owner", "minor_last_owner", "stats", "state"}
 
 // Program names (ELF SEC function names).
 var programNames = []string{

@@ -44,6 +44,16 @@ struct {
 	__type(value, struct minor_owner);
 } minor_owner SEC(".maps");
 
+/* Last known owner of a removed minor. Kept until the next removal overwrites
+ * it so userspace can still route a late KOBJ_REMOVE uevent after the live
+ * minor_owner record has been deleted. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32); /* input minor */
+	__type(value, struct minor_owner);
+} minor_last_owner SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, STAT_MAX);
@@ -67,6 +77,15 @@ static __always_inline void stat_inc(__u32 id)
 	__u64 *v = bpf_map_lookup_elem(&stats, &id);
 	if (v)
 		__sync_fetch_and_add(v, 1);
+}
+
+static __always_inline void remember_last_owner(__u32 minor,
+						struct minor_owner *rec)
+{
+	if (!rec)
+		return;
+	if (bpf_map_update_elem(&minor_last_owner, &minor, rec, BPF_ANY))
+		stat_inc(STAT_MINOR_UPDATE_FAIL);
 }
 
 struct classify_result {
@@ -654,6 +673,7 @@ int BPF_PROG(uinput_fentry_cdev_del, struct cdev *cdev, struct device *dev)
 	if (!rec)
 		return 0;
 	if (rec->dev_ptr == 0 || rec->dev_ptr == (__u64)dev) {
+		remember_last_owner(minor, rec);
 		bpf_map_delete_elem(&minor_owner, &minor);
 		stat_inc(STAT_MINOR_DELETE);
 	} else {
@@ -689,6 +709,7 @@ int BPF_PROG(uinput_fentry_evdev_disconnect, struct input_handle *handle)
 	bpf_core_read(&idev, sizeof(idev), &handle->dev);
 	if ((rec->dev_ptr == 0 || rec->dev_ptr == dptr) &&
 	    (rec->input_dev == 0 || rec->input_dev == (__u64)idev)) {
+		remember_last_owner(minor, rec);
 		bpf_map_delete_elem(&minor_owner, &minor);
 		stat_inc(STAT_MINOR_DELETE);
 	} else {

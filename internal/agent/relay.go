@@ -26,6 +26,7 @@ const (
 	netlinkKobjectUevent = 15
 	udevMonitorGroup     = 2 // UDEV_MONITOR_UDEV: udevd broadcasts processed events here
 	maxRelayMsgSize      = 1 << 20
+	minorCacheTTL        = 15 * time.Minute
 )
 
 // RunUeventRelayChild is the entrypoint for the internal child process that
@@ -123,8 +124,13 @@ type minorCacheEntry struct {
 // owning Pod's network namespace so libudev/libinput monitors see hotplug.
 type UeventRelay struct {
 	cfg Config
-	bpf *BPFManager
 	st  *StateStore
+
+	// lookupLiveMinor / lookupLastMinor default to the pinned BPF maps and are
+	// replaceable in tests. The last-owner map is pinned in BPF, so hotplug
+	// ownership survives agent restarts and outlives the 15-minute cache TTL.
+	lookupLiveMinor func(uint32) (*minorOwner, error)
+	lookupLastMinor func(uint32) (*minorOwner, error)
 
 	mu       sync.Mutex
 	enabled  bool
@@ -142,9 +148,8 @@ type UeventRelay struct {
 
 // NewUeventRelay creates the relay manager.
 func NewUeventRelay(cfg Config, bpf *BPFManager, st *StateStore) *UeventRelay {
-	return &UeventRelay{
+	r := &UeventRelay{
 		cfg:      cfg,
-		bpf:      bpf,
 		st:       st,
 		enabled:  cfg.EnableUeventRelay,
 		listener: -1,
@@ -153,6 +158,11 @@ func NewUeventRelay(cfg Config, bpf *BPFManager, st *StateStore) *UeventRelay {
 		minors:   map[uint32]minorCacheEntry{},
 		stopCh:   make(chan struct{}),
 	}
+	if bpf != nil {
+		r.lookupLiveMinor = bpf.LookupMinor
+		r.lookupLastMinor = bpf.LookupMinorLast
+	}
+	return r
 }
 
 func fileInodePair(path string) (uint64, uint64, error) {
@@ -303,24 +313,58 @@ func parseUeventProps(raw []byte) (string, map[string]string) {
 	return action, props
 }
 
+func relayPodUID(rec *minorOwner) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.Kind == OwnerPod && rec.NodeType == NodeEvdev {
+		return FormatPodUID(rec.PodUID)
+	}
+	return ""
+}
+
+func (r *UeventRelay) lookupMinor(fn func(uint32) (*minorOwner, error), minor uint32) *minorOwner {
+	if fn == nil {
+		return nil
+	}
+	rec, err := fn(minor)
+	if err != nil {
+		return nil
+	}
+	return rec
+}
+
+func (r *UeventRelay) rememberMinor(minor uint32, podUID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if podUID == "" {
+		delete(r.minors, minor)
+		return
+	}
+	r.minors[minor] = minorCacheEntry{podUID: podUID, at: time.Now()}
+}
+
 func (r *UeventRelay) ownerForMinor(minor uint32, action string) string {
-	if r.bpf != nil {
-		if rec, err := r.bpf.LookupMinor(minor); err == nil && rec != nil {
-			if rec.Kind == OwnerPod && rec.NodeType == NodeEvdev {
-				pod := FormatPodUID(rec.PodUID)
-				r.mu.Lock()
-				r.minors[minor] = minorCacheEntry{podUID: pod, at: time.Now()}
-				r.mu.Unlock()
-				return pod
-			}
-			if rec.Kind == OwnerHost || rec.Kind == OwnerUnknown {
-				return ""
-			}
-		}
+	// A REMOVE uevent is emitted after the BPF hooks delete the live record, so
+	// prefer the pinned last-owner entry for REMOVE. For ADD/CHANGE prefer the
+	// live entry and use last-owner only as a fallback for a device that was
+	// created and removed before the event was processed.
+	first, second := r.lookupLiveMinor, r.lookupLastMinor
+	if strings.EqualFold(action, "remove") {
+		first, second = second, first
+	}
+	rec := r.lookupMinor(first, minor)
+	if rec == nil {
+		rec = r.lookupMinor(second, minor)
+	}
+	if rec != nil {
+		podUID := relayPodUID(rec)
+		r.rememberMinor(minor, podUID)
+		return podUID
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e, ok := r.minors[minor]; ok && time.Since(e.at) < 15*time.Minute {
+	if e, ok := r.minors[minor]; ok && time.Since(e.at) < minorCacheTTL {
 		return e.podUID
 	}
 	return ""
@@ -669,7 +713,7 @@ func (r *UeventRelay) cleanup() {
 	// Expire caches.
 	r.mu.Lock()
 	for k, v := range r.minors {
-		if time.Since(v.at) > 15*time.Minute {
+		if time.Since(v.at) > minorCacheTTL {
 			delete(r.minors, k)
 		}
 	}
