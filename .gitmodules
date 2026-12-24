@@ -1,0 +1,3 @@
+[submodule "vmkit"]
+	path = vmkit
+	url = https://github.com/little-sparkleeesss/vmkit.git

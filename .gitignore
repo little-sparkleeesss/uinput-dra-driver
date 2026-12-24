@@ -1,0 +1,12 @@
+.work/
+bin/
+*.o
+*.elf
+.DS_Store
+
+__pycache__/
+*.pyc
+
+# generated SELinux policy package/module
+/deploy/selinux/uinput_dra.pp
+/deploy/selinux/uinput_dra.mod
