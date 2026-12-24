@@ -59,7 +59,9 @@ semodule -l | grep '^uinput_dra'
 - 打开 `/dev/input/mice` 被拒（SELinux + BPF LSM）。
 - `mknod`/bind-mount 自己的 minor 成功，其他/宿主 minor 返回 EACCES 且无新 AVC。
 - agent/plugin 使用 `seLinuxOptions.type: spc_t`（agent 同时 privileged；plugin 非特权、drop ALL
-  capabilities、无 hostPID/hostNetwork），进程域为 `unconfined_service_t`。
+  capabilities、无 hostPID/hostNetwork），进程域为 `spc_t`。策略模块额外允许 k3s 的
+  `unconfined_service_t` runc 向 `spc_t` 转换（含 `allowPrivilegeEscalation: false` 的
+  `nnp_transition`），否则 plugin 容器无法启动。
 
 AppArmor 节点需自行提供等价 profile。
 

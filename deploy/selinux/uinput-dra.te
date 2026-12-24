@@ -36,11 +36,20 @@ require {
     type event_device_t;
     type uhid_device_t;
     type udev_var_run_t;
+    type unconfined_service_t;
+    type spc_t;
     class chr_file { create getattr ioctl lock map open read unlink write };
     class dir { add_name getattr open read remove_name search write };
     class file { getattr map open read };
     class lnk_file { getattr read };
+    class process { transition dyntransition };
+    class process2 { nnp_transition };
 }
+
+# k3s 的 runc 运行在 unconfined_service_t；允许非特权 agent/plugin 容器
+# 以 spc_t 域启动（含 allowPrivilegeEscalation=false 时的 no_new_privs 转换）。
+allow unconfined_service_t spc_t:process { transition dyntransition };
+allow unconfined_service_t spc_t:process2 nnp_transition;
 
 # --- evdev event devices (/dev/input/eventN) and /dev/uinput ---------------
 # Opening/reading/writing/ioctl on injected or bind-mounted input devices.
