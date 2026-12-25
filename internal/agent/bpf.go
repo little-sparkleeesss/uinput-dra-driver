@@ -102,11 +102,14 @@ func (b *BPFManager) Start() (*StartResult, error) {
 	}
 
 	// Load kernel BTF explicitly so agent containers do not depend on a
-	// specific /sys mount location for CO-RE.
+	// specific /sys mount location for CO-RE. CO-RE relocations against
+	// types defined in loadable modules (for example struct evdev) need the
+	// corresponding split module BTF as an additional relocation target.
 	kspec, err := btf.LoadSpec(b.cfg.BTFPath)
 	if err != nil {
 		return nil, fmt.Errorf("加载内核 BTF %s 失败：%w", b.cfg.BTFPath, err)
 	}
+	moduleSpecs := loadModuleBTFSpecs(b.cfg.BTFPath, kspec)
 
 	// Create or reuse pinned maps.
 	sizes := map[string]uint32{
@@ -171,7 +174,8 @@ func (b *BPFManager) Start() (*StartResult, error) {
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
 		MapReplacements: replacements,
 		Programs: ebpf.ProgramOptions{
-			KernelTypes: kspec,
+			KernelTypes:            kspec,
+			ExtraRelocationTargets: moduleSpecs,
 		},
 	})
 	if err != nil {
@@ -339,6 +343,34 @@ func closeMaps(ms []*ebpf.Map) {
 			m.Close()
 		}
 	}
+}
+
+// loadModuleBTFSpecs loads split BTF for every loaded kernel module next to
+// vmlinux BTF. CO-RE relocations targeting module-defined types (for example
+// struct evdev) are poisoned when only vmlinux BTF is supplied as a target.
+func loadModuleBTFSpecs(btfPath string, base *btf.Spec) []*btf.Spec {
+	dir := filepath.Dir(btfPath)
+	baseName := filepath.Base(btfPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		klog.V(2).InfoS("读取内核模块 BTF 目录失败，仅使用 vmlinux BTF", "dir", dir, "err", err)
+		return nil
+	}
+	specs := make([]*btf.Spec, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == baseName {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		spec, err := btf.LoadSplitSpec(path, base)
+		if err != nil {
+			klog.V(1).InfoS("加载内核模块 BTF 失败，跳过", "module", e.Name(), "err", err)
+			continue
+		}
+		specs = append(specs, spec)
+	}
+	klog.V(1).InfoS("已加载内核模块 BTF 用于 CO-RE", "dir", dir, "modules", len(specs))
+	return specs
 }
 
 // listExistingPins returns program name -> existing pin paths under linksDir.
