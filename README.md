@@ -90,3 +90,11 @@ make test         # go test ./...
 - [test/README.md](test/README.md)：测试脚本、工具与镜像构建。
 - `vmkit/`：VM 测试子模块（`git submodule update --init vmkit`），见 [vmkit/README.md](vmkit/README.md)
   与 [test/vm/README.md](test/vm/README.md)。
+
+## 许可
+
+本项目以 [MIT License](LICENSE) 发布。以下部分例外：
+
+- `bpf/` 与 `kernel/` 下的 eBPF 程序和内核模块采用 GPL-2.0（见各文件 SPDX 标识），
+  以兼容 BPF helper 与内核模块的许可证要求；这些文件按其自身标识的 GPL-2.0 发布。
+- `vmkit/` 为独立子模块，遵循其自身的 MIT 许可（见 [vmkit/LICENSE](vmkit/LICENSE)）。
